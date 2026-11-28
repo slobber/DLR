@@ -151,6 +151,8 @@ namespace Microsoft.Scripting.Hosting.Shell {
 
         #region IConsole Members
 
+        public bool IsInputRedirected => System.Console.IsInputRedirected;
+
         public virtual string ReadLine(int autoIndentSize) {
             Write("".PadLeft(autoIndentSize), Style.Prompt);
 

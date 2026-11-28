@@ -11,6 +11,12 @@ namespace Microsoft.Scripting.Hosting.Shell {
     /// </summary>
     public interface IConsole {
         /// <summary>
+        /// True when input comes from a redirected stream rather than an
+        /// interactive terminal.
+        /// </summary>
+        bool IsInputRedirected => false;
+
+        /// <summary>
         /// Read a single line of interactive input, or a block of multi-line statements.
         /// 
         /// An event-driven GUI console can implement this method by creating a thread that

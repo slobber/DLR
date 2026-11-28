@@ -351,8 +351,11 @@ namespace Microsoft.Scripting.Hosting.Shell {
         protected string ReadStatement(out bool continueInteraction) {
             StringBuilder b = new StringBuilder();
             int autoIndentSize = 0;
+            bool showPrompts = !_console.IsInputRedirected;
 
-            _console.Write(Prompt, Style.Prompt);
+            if (showPrompts) {
+                _console.Write(Prompt, Style.Prompt);
+            }
 
             while (true) {
                 string line = ReadLine(autoIndentSize);
@@ -381,7 +384,9 @@ namespace Microsoft.Scripting.Hosting.Shell {
                 }
 
                 // Keep on reading input
-                _console.Write(PromptContinuation, Style.Prompt);
+                if (showPrompts) {
+                    _console.Write(PromptContinuation, Style.Prompt);
+                }
             }
         }
 
