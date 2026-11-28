@@ -23,16 +23,14 @@ namespace Microsoft.Scripting.Ast {
             = typeof(Runtime.AsyncHelpers).GetMethod(nameof(Runtime.AsyncHelpers.DriveAsync))!;
         private static readonly FieldInfo s_valueSlotField
             = typeof(StrongBox<object?>).GetField(nameof(StrongBox<object?>.Value))!;
-        private static readonly FieldInfo s_exceptionSlotField
-            = typeof(StrongBox<Exception?>).GetField(nameof(StrongBox<Exception?>.Value))!;
         private static readonly ConstructorInfo s_valueSlotCtor
             = typeof(StrongBox<object?>).GetConstructor(Type.EmptyTypes)!;
         private static readonly ConstructorInfo s_exceptionSlotCtor
             = typeof(StrongBox<Exception?>).GetConstructor(Type.EmptyTypes)!;
-        private static readonly MethodInfo s_captureMethod
-            = typeof(ExceptionDispatchInfo).GetMethod(nameof(ExceptionDispatchInfo.Capture))!;
-        private static readonly MethodInfo s_throwMethod
-            = typeof(ExceptionDispatchInfo).GetMethod(nameof(ExceptionDispatchInfo.Throw), Type.EmptyTypes)!;
+        private static readonly MethodInfo s_rethrowPendingMethod
+            = typeof(AsyncRewriter).GetMethod(
+                nameof(RethrowPending),
+                BindingFlags.NonPublic | BindingFlags.Static)!;
 
         private readonly AsyncExpression _node;
 
@@ -123,12 +121,15 @@ namespace Microsoft.Scripting.Ast {
         ///   debug point) parks an exception in the slot to make the body observe it at the resume point.
         /// </remarks>
         internal static Expression RethrowIfPending(Expression exceptionSlot) {
-            Expression readException = Expression.Field(exceptionSlot, s_exceptionSlotField);
-            return Expression.IfThen(
-                Expression.ReferenceNotEqual(readException, Expression.Constant(null, typeof(Exception))),
-                Expression.Call(
-                    Expression.Call(s_captureMethod, readException),
-                    s_throwMethod));
+            return Expression.Call(s_rethrowPendingMethod, exceptionSlot);
+        }
+
+        private static void RethrowPending(StrongBox<Exception?> exceptionSlot) {
+            Exception? pending = exceptionSlot.Value;
+            exceptionSlot.Value = null;
+            if (pending is not null) {
+                ExceptionDispatchInfo.Capture(pending).Throw();
+            }
         }
 
 

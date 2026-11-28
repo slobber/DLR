@@ -22,15 +22,25 @@ namespace Microsoft.Scripting.Runtime {
         private TaskCompletionSource<object?>? _yieldGate;
         private object? _producedYield;
         private bool _hasProducedYield;
+        private long _progressVersion;
+        private List<TaskCompletionSource<object?>>? _progressWaiters;
         private bool _enabled = true;
         private int _sawAwait;
         private int _sawBareYield;
+        private Func<IDisposable?>? _executionContext;
 
         public bool IsEnabled => Volatile.Read(ref _enabled);
         public bool SawAwait => Volatile.Read(ref _sawAwait) != 0;
         public bool SawBareYield => Volatile.Read(ref _sawBareYield) != 0;
+        public long ProgressVersion => Interlocked.Read(ref _progressVersion);
 
         public void Disable() => Volatile.Write(ref _enabled, false);
+
+        public void SetExecutionContext(Func<IDisposable?>? executionContext)
+            => Volatile.Write(ref _executionContext, executionContext);
+
+        internal IDisposable? EnterExecutionContext()
+            => Volatile.Read(ref _executionContext)?.Invoke();
 
         public bool ObserveAwait(Task task) {
             Volatile.Write(ref _sawAwait, 1);
@@ -42,6 +52,7 @@ namespace Microsoft.Scripting.Runtime {
             // outer state machine.
             lock (_sync) {
                 _awaiting = incomplete ? task : null;
+                SignalProgress();
             }
             return incomplete;
         }
@@ -97,9 +108,11 @@ namespace Microsoft.Scripting.Runtime {
         public void ResumeAndWait(Task task, object? value) {
             ResumeAwaiter? resume;
             TaskCompletionSource<object?>? yieldGate;
+            Task? previousAwait;
             lock (_sync) {
                 resume = _resume;
                 yieldGate = _yieldGate;
+                previousAwait = _awaiting;
                 _resume = null;
                 _awaiting = null;
                 _yieldGate = null;
@@ -107,6 +120,20 @@ namespace Microsoft.Scripting.Runtime {
             resume?.Complete();
             yieldGate?.TrySetResult(value);
             lock (_sync) {
+                if (_awaiting is { IsCompleted: true }
+                    && !ReferenceEquals(_awaiting, task)) {
+                    _awaiting = null;
+                }
+                // Resuming an await does not necessarily produce a new
+                // suspension: the continuation may still be waiting for the
+                // same nested Task. Keep that Task observable so send() can
+                // return to the event loop instead of blocking it while the
+                // Task's continuation waits for loop-thread callbacks.
+                if (_awaiting is null
+                    && !task.IsCompleted
+                    && previousAwait is { IsCompleted: false }) {
+                    _awaiting = previousAwait;
+                }
                 while (_awaiting is null && !task.IsCompleted) {
                     Monitor.Wait(_sync, 100);
                 }
@@ -124,9 +151,23 @@ namespace Microsoft.Scripting.Runtime {
                 _awaiting = gate.Task;
                 _producedYield = value;
                 _hasProducedYield = true;
+                SignalProgress();
                 Monitor.PulseAll(_sync);
             }
             return gate.Task;
+        }
+
+        public Task WaitForProgress(long version) {
+            lock (_sync) {
+                if (_progressVersion != version) {
+                    return Task.CompletedTask;
+                }
+
+                var waiter = new TaskCompletionSource<object?>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                (_progressWaiters ??= new List<TaskCompletionSource<object?>>()).Add(waiter);
+                return waiter.Task;
+            }
         }
 
         public bool TryConsumeYield(out object? value) {
@@ -144,8 +185,21 @@ namespace Microsoft.Scripting.Runtime {
 
         public void NotifyCompleted() {
             lock (_sync) {
+                SignalProgress();
                 Monitor.PulseAll(_sync);
             }
+        }
+
+        private void SignalProgress() {
+            _progressVersion++;
+            if (_progressWaiters is null) {
+                return;
+            }
+
+            foreach (TaskCompletionSource<object?> waiter in _progressWaiters) {
+                waiter.TrySetResult(null);
+            }
+            _progressWaiters.Clear();
         }
 
         internal sealed class ResumeAwaiter : INotifyCompletion {
@@ -273,15 +327,23 @@ namespace Microsoft.Scripting.Runtime {
             try {
                 observer?.OnNext(new AsyncBodyEvent(AsyncBodyEventKind.Started, null));
                 while (true) {
-                    try {
-                        if (!states.MoveNext()) break;
-                    } catch (Exception ex) when (observer is not null) {
-                        // The body has raised: the task fails with the exception.
-                        interrupts?.Close();
-                        observer.OnError(ex);
-                        throw;
+                    bool moved;
+                    using (coordinator?.EnterExecutionContext()) {
+                        try {
+                            moved = states.MoveNext();
+                        } catch (Exception ex) when (observer is not null) {
+                            // The body has raised: the task fails with the exception.
+                            interrupts?.Close();
+                            observer.OnError(ex);
+                            throw;
+                        }
                     }
+                    if (!moved) break;
                     object? item = states.Current;
+                    // The body has consumed the previous await's value or
+                    // exception before yielding its next awaitable.
+                    valueSlot.Value = null;
+                    exceptionSlot.Value = null;
 
                     // Surface an interrupt or cancellation at the just-yielded suspension point so the body's try/except around
                     // `await` can observe it.
@@ -305,8 +367,10 @@ namespace Microsoft.Scripting.Runtime {
                                 await coordinator.WaitForResume(task);
                             }
                             // The interrupt source's token is cancelled by an interrupt as well as by cancellationToken.
-                            bool interruptible = interrupts is not null && !task.IsCompleted;
-                            CancellationToken token = interruptible ? interrupts!.GetToken() : cancellationToken;
+                            bool interruptible = interrupts is not null;
+                            CancellationToken token = interruptible && !task.IsCompleted
+                                ? interrupts!.GetToken()
+                                : cancellationToken;
                             // Task.WaitAsync is BCL on net6+, polyfilled by Meziantou.Polyfill on net4x/netstandard2.0.
                             Task waiting = task.WaitAsync(token);
 
