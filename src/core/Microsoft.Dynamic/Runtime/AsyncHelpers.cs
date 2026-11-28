@@ -390,7 +390,7 @@ namespace Microsoft.Scripting.Runtime {
                                 exceptionSlot.Value = ex;
                             }
                             Exception? superseded = interruptible
-                                ? ResolveInterruptibleAwait(valueSlot, exceptionSlot, interrupts!, token, cancellationToken)
+                                ? ResolveInterruptibleAwait(valueSlot, exceptionSlot, interrupts!, task, token, cancellationToken)
                                 : null;
                             if (suspends) observer!.OnNext(new AsyncBodyEvent(AsyncBodyEventKind.Resumed, superseded));
                         } finally {
@@ -427,14 +427,26 @@ namespace Microsoft.Scripting.Runtime {
         ///   Settles what the body observes after an await that waited on the token of <paramref name="interrupts"/>.
         ///   Returns the exception the await would have raised if an interrupt wins over it, otherwise <see langword="null"/>.
         /// </summary>
-        private static Exception? ResolveInterruptibleAwait(StrongBox<object?> valueSlot, StrongBox<Exception?> exceptionSlot,
-                                                            AsyncInterruptSource interrupts, CancellationToken token, CancellationToken cancellationToken) {
+        private static Exception? ResolveInterruptibleAwait(
+            StrongBox<object?> valueSlot,
+            StrongBox<Exception?> exceptionSlot,
+            AsyncInterruptSource interrupts,
+            Task awaited,
+            CancellationToken token,
+            CancellationToken cancellationToken) {
             // Whether the token, and not the awaited task, ended the wait.
             // Task.WaitAsync (and its polyfill since Meziantou.Polyfill 1.0.172) cancels with the token it was given,
             // which only the interrupt source hands out.
             bool waitCancelled = exceptionSlot.Value is OperationCanceledException oce && oce.CancellationToken == token;
 
             if (interrupts.TakePending() is Exception interrupt) {
+                if (exceptionSlot.Value is not null
+                    and not OperationCanceledException) {
+                    // A completed fault is the outcome of the await. A
+                    // cancellation queued while that failure was being
+                    // delivered must not replace it.
+                    return null;
+                }
                 // A pending interrupt wins over the awaited result or exception.
                 Exception? superseded = waitCancelled ? null : exceptionSlot.Value;
                 valueSlot.Value = null;
@@ -522,8 +534,10 @@ namespace Microsoft.Scripting.Runtime {
 
                         // Suspension point — await internally, do not surface to the consumer.
                         Task task = awaitPoint.Task;
-                        bool interruptible = interrupts is not null && !task.IsCompleted;
-                        CancellationToken token = interruptible ? interrupts!.GetToken() : cancellationToken;
+                        bool interruptible = interrupts is not null;
+                        CancellationToken token = interruptible && !task.IsCompleted
+                            ? interrupts!.GetToken()
+                            : cancellationToken;
                         Task waiting = task.WaitAsync(token);
                         bool suspends = observer is not null && !waiting.IsCompleted;
                         if (suspends) observer!.OnNext(new AsyncBodyEvent(AsyncBodyEventKind.Awaiting, task));
@@ -536,7 +550,7 @@ namespace Microsoft.Scripting.Runtime {
                             exceptionSlot.Value = ex;
                         }
                         Exception? superseded = interruptible
-                            ? ResolveInterruptibleAwait(valueSlot, exceptionSlot, interrupts!, token, cancellationToken)
+                            ? ResolveInterruptibleAwait(valueSlot, exceptionSlot, interrupts!, task, token, cancellationToken)
                             : null;
                         if (suspends) observer!.OnNext(new AsyncBodyEvent(AsyncBodyEventKind.Resumed, superseded));
                     } else {
