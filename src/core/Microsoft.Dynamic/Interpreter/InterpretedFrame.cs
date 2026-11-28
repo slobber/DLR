@@ -106,6 +106,10 @@ namespace Microsoft.Scripting.Interpreter {
             StackIndex = Interpreter.LocalCount + depth;
         }
 
+        internal void ClearStackValues(int start, int count) {
+            Array.Clear(Data, start, count);
+        }
+
         public object Peek() {
             return Data[StackIndex - 1];
         }

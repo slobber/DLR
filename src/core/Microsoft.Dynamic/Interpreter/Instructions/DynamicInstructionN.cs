@@ -46,9 +46,13 @@ namespace Microsoft.Scripting.Interpreter {
             object ret = _targetInvocationInstruction.InvokeInstance(_targetDelegate, args);
             if (_isVoid) {
                 frame.StackIndex = first;
+                frame.ClearStackValues(first, _argumentCount);
             } else {
                 frame.Data[first] = ret;
                 frame.StackIndex = first + 1;
+                if (_argumentCount > 1) {
+                    frame.ClearStackValues(first + 1, _argumentCount - 1);
+                }
             }
 
             return 1;
