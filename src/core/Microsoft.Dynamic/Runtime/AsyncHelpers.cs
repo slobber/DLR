@@ -25,6 +25,7 @@ namespace Microsoft.Scripting.Runtime {
         private long _progressVersion;
         private List<TaskCompletionSource<object?>>? _progressWaiters;
         private bool _enabled = true;
+        private int _resumeOnDriverThread;
         private int _sawAwait;
         private int _sawBareYield;
         private Func<IDisposable?>? _executionContext;
@@ -32,9 +33,15 @@ namespace Microsoft.Scripting.Runtime {
         public bool IsEnabled => Volatile.Read(ref _enabled);
         public bool SawAwait => Volatile.Read(ref _sawAwait) != 0;
         public bool SawBareYield => Volatile.Read(ref _sawBareYield) != 0;
+        public bool IsExternallyDriven
+            => Volatile.Read(ref _executionContext) is not null;
+        public bool ShouldWaitForResume
+            => IsExternallyDriven || Volatile.Read(ref _resumeOnDriverThread) != 0;
         public long ProgressVersion => Interlocked.Read(ref _progressVersion);
 
         public void Disable() => Volatile.Write(ref _enabled, false);
+        public void ResumeOnDriverThread()
+            => Volatile.Write(ref _resumeOnDriverThread, 1);
 
         public void SetExecutionContext(Func<IDisposable?>? executionContext)
             => Volatile.Write(ref _executionContext, executionContext);
@@ -52,6 +59,9 @@ namespace Microsoft.Scripting.Runtime {
             // outer state machine.
             lock (_sync) {
                 _awaiting = incomplete ? task : null;
+                if (incomplete && IsEnabled && ShouldWaitForResume) {
+                    _resume ??= new ResumeAwaiter();
+                }
                 SignalProgress();
             }
             return incomplete;
@@ -70,13 +80,16 @@ namespace Microsoft.Scripting.Runtime {
         public static bool IsYield(Task task) => YieldTasks.TryGetValue(task, out _);
 
         internal ResumeAwaiter WaitForResume(Task awaited) {
-            var resume = new ResumeAwaiter();
             lock (_sync) {
+                if (_resume is { IsCompleted: true } completed) {
+                    _resume = null;
+                    return completed;
+                }
                 _awaiting = awaited;
-                _resume = resume;
+                _resume ??= new ResumeAwaiter();
                 Monitor.PulseAll(_sync);
+                return _resume;
             }
-            return resume;
         }
 
         public bool TryGetAwait([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Task? awaited) {
@@ -92,7 +105,9 @@ namespace Microsoft.Scripting.Runtime {
             lock (_sync) {
                 resume = _resume;
                 yieldGate = _yieldGate;
-                _resume = null;
+                if (resume is null || resume.HasContinuation) {
+                    _resume = null;
+                }
                 _awaiting = null;
                 _yieldGate = null;
             }
@@ -113,7 +128,9 @@ namespace Microsoft.Scripting.Runtime {
                 resume = _resume;
                 yieldGate = _yieldGate;
                 previousAwait = _awaiting;
-                _resume = null;
+                if (resume is null || resume.HasContinuation) {
+                    _resume = null;
+                }
                 _awaiting = null;
                 _yieldGate = null;
             }
@@ -206,7 +223,21 @@ namespace Microsoft.Scripting.Runtime {
             private Action? _continuation;
             private bool _completed;
 
-            public bool IsCompleted => false;
+            public bool IsCompleted {
+                get {
+                    lock (this) {
+                        return _completed;
+                    }
+                }
+            }
+
+            public bool HasContinuation {
+                get {
+                    lock (this) {
+                        return _continuation is not null;
+                    }
+                }
+            }
 
             public ResumeAwaiter GetAwaiter() => this;
 
@@ -362,8 +393,10 @@ namespace Microsoft.Scripting.Runtime {
 
                     if (item is Task task) {
                         try {
-                            if (coordinator is not null && coordinator.ObserveAwait(task) &&
-                                coordinator.IsEnabled) {
+                            bool observesAwait = coordinator?.ObserveAwait(task) == true;
+                            if (observesAwait &&
+                                coordinator!.IsEnabled &&
+                                coordinator.ShouldWaitForResume) {
                                 await coordinator.WaitForResume(task);
                             }
                             // The interrupt source's token is cancelled by an interrupt as well as by cancellationToken.
