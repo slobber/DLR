@@ -470,7 +470,11 @@ namespace Microsoft.Scripting.Runtime {
             // Whether the token, and not the awaited task, ended the wait.
             // Task.WaitAsync (and its polyfill since Meziantou.Polyfill 1.0.172) cancels with the token it was given,
             // which only the interrupt source hands out.
-            bool waitCancelled = exceptionSlot.Value is OperationCanceledException oce && oce.CancellationToken == token;
+            // A completed await and its Python cancellation may both carry
+            // the default token. Equality alone would discard the original exception.
+            bool waitCancelled = token.IsCancellationRequested
+                && exceptionSlot.Value is OperationCanceledException oce
+                && oce.CancellationToken == token;
 
             if (interrupts.TakePending() is Exception interrupt) {
                 if (exceptionSlot.Value is not null
