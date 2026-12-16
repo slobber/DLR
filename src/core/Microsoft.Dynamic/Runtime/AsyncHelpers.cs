@@ -423,7 +423,7 @@ namespace Microsoft.Scripting.Runtime {
                                 exceptionSlot.Value = ex;
                             }
                             Exception? superseded = interruptible
-                                ? ResolveInterruptibleAwait(valueSlot, exceptionSlot, interrupts!, task, token, cancellationToken)
+                                ? ResolveInterruptibleAwait(valueSlot, exceptionSlot, interrupts!, coordinator, token, cancellationToken)
                                 : null;
                             if (suspends) observer!.OnNext(new AsyncBodyEvent(AsyncBodyEventKind.Resumed, superseded));
                         } finally {
@@ -464,7 +464,7 @@ namespace Microsoft.Scripting.Runtime {
             StrongBox<object?> valueSlot,
             StrongBox<Exception?> exceptionSlot,
             AsyncInterruptSource interrupts,
-            Task awaited,
+            AsyncSuspensionCoordinator? coordinator,
             CancellationToken token,
             CancellationToken cancellationToken) {
             // Whether the token, and not the awaited task, ended the wait.
@@ -477,11 +477,9 @@ namespace Microsoft.Scripting.Runtime {
                 && oce.CancellationToken == token;
 
             if (interrupts.TakePending() is Exception interrupt) {
-                if (exceptionSlot.Value is not null
-                    and not OperationCanceledException) {
-                    // A completed fault is the outcome of the await. A
-                    // cancellation queued while that failure was being
-                    // delivered must not replace it.
+                if (coordinator is not null && exceptionSlot.Value is not null and not OperationCanceledException) {
+                    // Coordinated coroutines deliver the completed fault before a
+                    // queued cancellation. Ordinary DLR awaits report it as superseded.
                     return null;
                 }
                 // A pending interrupt wins over the awaited result or exception.
@@ -587,7 +585,7 @@ namespace Microsoft.Scripting.Runtime {
                             exceptionSlot.Value = ex;
                         }
                         Exception? superseded = interruptible
-                            ? ResolveInterruptibleAwait(valueSlot, exceptionSlot, interrupts!, task, token, cancellationToken)
+                            ? ResolveInterruptibleAwait(valueSlot, exceptionSlot, interrupts!, null, token, cancellationToken)
                             : null;
                         if (suspends) observer!.OnNext(new AsyncBodyEvent(AsyncBodyEventKind.Resumed, superseded));
                     } else {

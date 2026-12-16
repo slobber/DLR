@@ -264,6 +264,30 @@ namespace Microsoft.Dynamic.Test {
             Assert.That(observer.Events[2].Payload, Is.Null);
         }
 
+        [Test]
+        public void CoordinatedAwaitPreservesFaultWhenInterruptedBeforeResume() {
+            var source = new AsyncInterruptSource();
+            var awaited = new TaskCompletionSource<object>();
+            var fault = new ArgumentException();
+            var context = new QueueContext();
+            var observer = new Recorder();
+            var body = CatchInvalidOperation(Await(awaited.Task), Value("caught"));
+            var node = AstUtils.Async("test", body, Expression.Constant(source),
+                coordinator: Expression.Constant(new AsyncSuspensionCoordinator())).WithObserver(Expression.Constant(observer));
+            var task = context.Run(Expression.Lambda<Func<Task<object>>>(node).Compile());
+
+            awaited.SetException(fault);
+            Assert.That(SpinWait.SpinUntil(() => context.Count > 0, s_timeout), Is.True);
+            Assert.That(source.Interrupt(new InvalidOperationException()), Is.True);
+            context.RunOne();
+            WaitFor(task);
+
+            Assert.That(task.Exception!.InnerException, Is.SameAs(fault));
+            Assert.That(observer.Log, Is.EqualTo(["Started", "Awaiting", "Resumed", "OnError"]));
+            Assert.That(observer.Events[2].Payload, Is.Null);
+            Assert.That(observer.Error, Is.SameAs(fault));
+        }
+
         public enum AwaitedOutcome { Faulted, FaultedWithCancellation, Cancelled }
 
         [TestCase(AwaitedOutcome.Faulted)]

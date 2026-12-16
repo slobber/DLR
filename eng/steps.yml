@@ -14,7 +14,7 @@ steps:
      if($level -eq 'final') {
          $PackageVersion = "$major.$minor.$micro"
      } elseif($level -ne 'final' -or $serial -ne '0') {
-         $PackageVersion = "$major.$minor.$micro-$level$serial"
+         $PackageVersion = "$major.$minor.$micro-$level.$serial"
      }
 
      # store the package version to an environment variable

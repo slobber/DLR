@@ -111,12 +111,10 @@ namespace Microsoft.Scripting.Utils {
             }
 
             public T Bind(DynamicMetaObjectBinder binder, int compilationThreshold, object?[] args) {
-                if (CachedBindingInfo<T>.LastInterpretedFailure is not null && CachedBindingInfo<T>.LastInterpretedFailure.Binder == binder) {
-                    // we failed the rule because we have a compiled target available, return the compiled target
-                    Debug.Assert(CachedBindingInfo<T>.LastInterpretedFailure.CompiledTarget is not null);
-                    var res = CachedBindingInfo<T>.LastInterpretedFailure.CompiledTarget!; // CheckCompiled sets LastInterpretedFailure only once CompiledTarget is set
+                if (CachedBindingInfo<T>.LastInterpretedFailure?.TryGetTarget(out var previous) == true && previous.Binder == binder) {
+                    Debug.Assert(previous.CompiledTarget is not null);
                     CachedBindingInfo<T>.LastInterpretedFailure = null;
-                    return res;
+                    return previous.CompiledTarget!;
                 }
 
                 // we haven't produced a rule yet....
@@ -243,11 +241,14 @@ namespace Microsoft.Scripting.Utils {
     }
 
     internal sealed class CachedBindingInfo<T> : CachedBindingInfo where T : class {
-        public T? CompiledTarget;
+        public volatile T? CompiledTarget;
         public Expression<T>? Target;
 
+        // Update can find another matching rule without calling Bind. In that case a
+        // pooled thread must not keep the abandoned rule and its language context alive.
+        // A live interpreted rule already owns its binding info.
         [ThreadStatic]
-        public static CachedBindingInfo<T>? LastInterpretedFailure;
+        public static WeakReference<CachedBindingInfo<T>>? LastInterpretedFailure;
 
         public CachedBindingInfo(DynamicMetaObjectBinder binder, int compilationThreshold)
             : base(binder, compilationThreshold) {
@@ -263,7 +264,11 @@ namespace Microsoft.Scripting.Utils {
             }
 
             if (CompiledTarget is not null) {
-                LastInterpretedFailure = this;
+                if (LastInterpretedFailure is null) {
+                    LastInterpretedFailure = new WeakReference<CachedBindingInfo<T>>(this);
+                } else {
+                    LastInterpretedFailure.SetTarget(this);
+                }
                 return false;
             }
 
